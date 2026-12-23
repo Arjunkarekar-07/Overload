@@ -1,0 +1,4 @@
+# Netlify rebuilds site/index.html from overload.html on every push, then serves the site folder.
+[build]
+  command = "node build-site.mjs"
+  publish = "site"

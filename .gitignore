@@ -1,0 +1,7 @@
+# local only
+.claude/
+*.zip
+overload.v*.html
+artifact.html
+firestore-rules.txt
+overload-backup-*.json
