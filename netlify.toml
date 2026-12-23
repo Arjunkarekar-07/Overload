@@ -2,3 +2,16 @@
 [build]
   command = "node build-site.mjs"
   publish = "site"
+
+# Google login served from our own address (see site/firebase-config.js)
+[[redirects]]
+  from = "/__/auth/*"
+  to = "https://overload-4de11.firebaseapp.com/__/auth/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/__/firebase/*"
+  to = "https://overload-4de11.firebaseapp.com/__/firebase/:splat"
+  status = 200
+  force = true
