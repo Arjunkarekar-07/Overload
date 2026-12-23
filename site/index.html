@@ -4,6 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="description" content="Track your lifts and beat last week's numbers.">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Overload">
+<meta name="theme-color" content="#EEF0F5" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#090B11" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%232B4CF0'/%3E%3Ccircle cx='16' cy='16' r='5' fill='white'/%3E%3C/svg%3E">
 <style>
 :root { color-scheme: light; padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
@@ -1062,7 +1069,7 @@ window.OVERLOAD_PUBLIC = true;
     progEx: null,
     exView: "plan", reorder: false, flashRow: null,
     confirmImport: null,
-    obUnit: "kg", obPlan: PUBLIC ? "ppl" : "coach", confirmCoach: false, planDay: null,
+    obUnit: "kg", obPlan: "coach", confirmCoach: false, planDay: null,
     rest: null,
     sheet: null, edit: null,
     platesSeen: new Set(), volAnimated: false, lineAnimated: {},
@@ -1128,7 +1135,10 @@ window.OVERLOAD_PUBLIC = true;
           if (!isFinite(w) || w < 0 || w > 5000 || !isFinite(r) || r < 0 || r > 999) return;
           sets.push({ w: r2(w), r: Math.round(r) });
         });
-        if (sets.length) entries[cleanStr(id, 64)] = Object.assign({}, e, { name: cleanStr(e.name, 60), sets });
+        if (sets.length) {
+          const en = entries[cleanStr(id, 64)] = Object.assign({}, e, { name: cleanStr(e.name, 60), sets });
+          if (typeof e.day === "string" && cleanStr(e.day, 30)) en.day = cleanStr(e.day, 30); else delete en.day;
+        }
       });
     }
     if (!Object.keys(entries).length) return null;
@@ -1182,7 +1192,8 @@ window.OVERLOAD_PUBLIC = true;
     Object.keys(d.n).forEach(n => {
       if (!n.startsWith("e:")) return;
       const id = n.slice(2), sets = mergeSets(d, id, setsOf(local, id), setsOf(remote, id));
-      if (sets.length) out.entries[id] = { name: (local && local.entries && local.entries[id] || out.entries[id] || {}).name || "", sets };
+      const from = (local && local.entries && local.entries[id]) || out.entries[id] || {};
+      if (sets.length) { out.entries[id] = { name: from.name || "", sets }; if (from.day) out.entries[id].day = from.day; }
       else delete out.entries[id];
     });
     if (local) {
@@ -1205,10 +1216,10 @@ window.OVERLOAD_PUBLIC = true;
         }
       } catch (e) { db = null; }
       if (db && id) {
-        this.db = db; this.uid = id; this.base = "data/users/" + id; S.mode = "cloud"; renderChrome();
+        this.db = db; this.uid = id; this.base = "data/users/" + id; S.mode = "cloud"; loadDraft(); renderChrome();
         staleTimer = setTimeout(() => { if (!S.loaded) { S.stale = true; render(); } }, 10000);
         this.subscribe();
-      } else { S.mode = "local"; this.loadLocal(); S.loaded = true; render(); }
+      } else { S.mode = "local"; loadDraft(); this.loadLocal(); S.loaded = true; render(); }
     },
     subscribe() {
       this.db.collection(this.base).onSnapshot(snap => {
@@ -1398,7 +1409,7 @@ window.OVERLOAD_PUBLIC = true;
     dropLocalLog() { S.localLog = null; try { localStorage.removeItem(LS_KEY); } catch (e) { /* ignore */ } },
   };
   window.overloadDrain = () => Store.drain();
-  window.addEventListener("pagehide", () => Store.flush());
+  window.addEventListener("pagehide", () => { Store.flush(); keepDraft(true); });
   window.addEventListener("online", () => Object.keys(dirty).forEach(k => Store.schedule(k, 0)));
   /* browser storage mode: another tab saved, so pick up its version instead of overwriting it later */
   window.addEventListener("storage", e => {
@@ -1447,7 +1458,7 @@ window.OVERLOAD_PUBLIC = true;
     if (prev && topOf(prev.sets) === top && missed(prev) && missed(last) && top > 0) {
       const step = inc || 1;
       const w = r2(Math.max(0, Math.floor((top * 0.9) / step) * step));
-      if (w > 0) return { w, reps: fill(lo), status: "deload", pill: "Deload −10%", note: `Missed ${n} × ${lo} at ${fmtW(top)} ${u} twice in a row. Drop to ${fmtW(w)} ${u}, nail the reps, and build back up.` };
+      if (w >= top * 0.8 && w > 0) return { w, reps: fill(lo), status: "deload", pill: `Deload −${Math.round((1 - w / top) * 100)}%`, note: `Missed ${n} × ${lo} at ${fmtW(top)} ${u} twice in a row. Drop to ${fmtW(w)} ${u}, nail the reps, and build back up.` };
     }
     if (metAll(last.sets, n, lo)) {
       const reps = Array.from({ length: n }, (_, i) => Math.min((work[i] ?? lo) + 1, hi));
@@ -1466,6 +1477,29 @@ window.OVERLOAD_PUBLIC = true;
   /* Set-row drafts carry a signature of the target and of the saved sets they were built from.
      When either changes (history edited/deleted, another device logged sets) the draft is rebuilt:
      done rows come from what's saved, rows the user typed into are kept, the rest refill from the new target. */
+  const DRAFT_KEY = "overload.draft";
+  let draftT = null;
+  function keepDraft(now) {
+    clearTimeout(draftT);
+    if (!now) { draftT = setTimeout(() => keepDraft(true), 250); return; }
+    if (!S.loaded || !S.profile) return;
+    try {
+      const from = addDays(today(), -2), rows = {};
+      Object.keys(S.draft).forEach(k => { const d = S.draft[k]; if (k.slice(0, 10) >= from) rows[k] = { r: d, t: d.tsig, s: d.ssig }; });
+      localStorage.setItem(DRAFT_KEY, JSON.stringify({ who: Store.uid || "", rows }));
+    } catch (e) { /* storage blocked: rows just start fresh after a reload */ }
+  }
+  function loadDraft() {
+    try {
+      const v = JSON.parse(localStorage.getItem(DRAFT_KEY) || "null"), from = addDays(today(), -2);
+      if (!v || v.who !== (Store.uid || "") || !v.rows) return;
+      Object.keys(v.rows).forEach(k => {
+        const d = v.rows[k];
+        if (k.slice(0, 10) < from || !d || !Array.isArray(d.r) || !d.r.length || d.r.length > 30 || !d.r.every(x => x && typeof x === "object")) return;
+        const rows = d.r; rows.tsig = d.t; rows.ssig = d.s; S.draft[k] = rows;
+      });
+    } catch (e) { /* unreadable: start fresh */ }
+  }
   function draftFor(ex, date) {
     const key = date + "|" + ex.id;
     const t = target(ex, history(ex.id, date));
@@ -1511,6 +1545,7 @@ window.OVERLOAD_PUBLIC = true;
     if (!s.entries) s.entries = {};
     if (done.length) s.entries[ex.id] = { name: ex.name, sets: done };
     else delete s.entries[ex.id];
+    if (done.length) s.entries[ex.id].day = ex.day || "General";
     s.updatedAt = Date.now();
     if (done.length && !s.startedAt) s.startedAt = Date.now();
     if (done.length && !s.day && S.day && S.day !== ALL) s.day = S.day;
@@ -1524,23 +1559,38 @@ window.OVERLOAD_PUBLIC = true;
     const exDay = {}; exercises().forEach(e => (exDay[e.id] = e.day || "General"));
     const c = {};
     Object.keys(s.entries || {}).forEach(id => { const d = exDay[id]; if (d) c[d] = (c[d] || 0) + 1; });
-    const ks = Object.keys(c).sort((a, b) => c[b] - c[a]);
-    if (mixed && ks.length > 1) return "Mixed";
-    if (s.day) return s.day;
-    return ks[0] || null;
+    if (mixed) {
+      /* label: the days these lifts belonged to when they were logged */
+      const then = new Set(Object.keys(s.entries || {}).map(id => s.entries[id].day || exDay[id]).filter(Boolean));
+      if (then.size) return then.size > 1 ? "Mixed" : [...then][0];
+      return s.day || null;
+    }
+    /* most lifts wins; a tie goes to the day it was started on. Lifts no longer in the plan: only the name is left */
+    const ks = Object.keys(c).sort((a, b) => c[b] - c[a] || (b === s.day) - (a === s.day));
+    return ks[0] || s.day || null;
   }
+  /* "Mon · Push", "Monday" and "Wednesday legs" are weekdays; "Monster legs" is not */
+  const WEEKDAYS = [/^sun(day)?\b/i, /^mon(day)?\b/i, /^tue(s|sday)?\b/i, /^wed(s|nesday)?\b/i, /^thu(r|rs|rsday)?\b/i, /^fri(day)?\b/i, /^sat(urday)?\b/i];
+  const weekdayOf = name => WEEKDAYS.findIndex(r => r.test(String(name).trim()));
   function suggestedDay(date) {
     const ds = days(); if (!ds.length) return null;
     const cur = S.sessions[sessionId(date)];
     const cd = dayOfSession(cur);
     if (cur && cd && ds.includes(cd)) return { day: cd, why: "logged" };
-    const wd = parseDate(date).toLocaleDateString("en-US", { weekday: "short" }).toLowerCase();
-    const byWd = ds.find(d => String(d).toLowerCase().startsWith(wd));
+    const byWd = ds.find(d => weekdayOf(d) === parseDate(date).getDay());
     if (byWd) return { day: byWd, why: "next" };
-    if (ds.some(d => /^(mon|tue|wed|thu|fri|sat|sun)\b/i.test(d))) return { day: ds[0], why: "rest" };
-    const prev = Object.values(S.sessions).filter(s => s && s.date < date).sort((a, b) => (a.date < b.date ? 1 : -1))[0];
-    if (prev) { const d = dayOfSession(prev); const i = ds.indexOf(d); if (i >= 0) return { day: ds[(i + 1) % ds.length], why: "next" }; }
-    return { day: ds[0], why: "next" };
+    if (ds.some(d => weekdayOf(d) >= 0)) return { day: ds[0], why: "rest" };
+    /* no weekdays in the plan: rotate. Today continues from the last workout, later dates carry on from today */
+    const after = d => {
+      const prev = Object.values(S.sessions).filter(s => s && s.date < d && ds.includes(dayOfSession(s))).sort((a, b) => (a.date < b.date ? 1 : -1))[0];
+      return prev ? (ds.indexOf(dayOfSession(prev)) + 1) % ds.length : -1;
+    };
+    const t = today(), gap = Math.round((parseDate(date) - parseDate(t)) / 864e5);
+    const own = after(date);
+    if (gap <= 0 && own >= 0) return { day: ds[own], why: "next" };
+    const logged = ds.indexOf(dayOfSession(S.sessions[sessionId(t)]));
+    const base = logged >= 0 ? logged : Math.max(0, after(t));
+    return { day: ds[(((base + gap) % ds.length) + ds.length) % ds.length], why: "next" };
   }
 
   function weekStats(ws) {
@@ -1654,6 +1704,7 @@ window.OVERLOAD_PUBLIC = true;
     }
     const fx = S.tabFx && !reduce(); S.tabFx = false;
     $("#app").innerHTML = `<div class="screen${fx ? " enter" : ""}">${html}</div>`;
+    keepDraft();
     try { drawCharts(); } catch (e) { LC = null; }
     S.flash = null; /* one-shot: lock animations never replay on later renders */
     if (focusId) { const el = document.getElementById(focusId); if (el && !el.disabled) { try { el.focus({ preventScroll: true }); } catch (e) { /* ignore */ } } }
@@ -1706,7 +1757,8 @@ window.OVERLOAD_PUBLIC = true;
      ===================================================================== */
   function todayHTML() {
     const exs = exercises(), ds = days(), sug = suggestedDay(S.date);
-    if (!S.day || (S.day !== ALL && !ds.includes(S.day))) S.day = sug ? sug.day : ALL;
+    if (!S.day || (S.day !== ALL && !ds.includes(S.day))) S.dayAuto = true;
+    if (S.dayAuto) S.day = sug ? sug.day : ALL;
     const list = dayList(S.day);
     const side = dateHeadHTML() + weekRowHTML() + heroHTML(list, sug) + dayChipsHTML(ds, sug);
     let main;
@@ -1772,9 +1824,10 @@ window.OVERLOAD_PUBLIC = true;
     const allDone = tot.planned > 0 && tot.done >= tot.planned;
     const u = unit();
     let chip = "";
-    if (finished) chip = `<span class="hero-chip done">${ic("check")}Done</span>`;
+    if (finished && tot.done > 0) chip = `<span class="hero-chip done">${ic("check")}Done</span>`;
     else if (tot.done > 0) chip = `<span class="hero-chip">Logged</span>`;
     else if (sug && sug.day === S.day && sug.why === "next") chip = `<span class="hero-chip">Up next</span>`;
+    else if (sug && sug.why === "rest") chip = `<span class="hero-chip">Rest day</span>`;
     const ws = weekStart(S.date), tw = weekStats(ws), pw = weekStats(addDays(ws, -7));
     const pct = pw.vol ? Math.round(((tw.vol - pw.vol) / pw.vol) * 100) : null;
     const weekLine = `${ws === weekStart(today()) ? "This week" : "That week"} · ${plural(tw.sessions, "session")}${pct == null ? "" : ` · <span class="${pct >= 0 ? "upc" : "dnc"}">${ic(pct >= 0 ? "arrowUp" : "arrowDown")}${Math.abs(pct)}%</span> volume`}`;
@@ -1904,7 +1957,7 @@ window.OVERLOAD_PUBLIC = true;
       ${sum}<div class="ex-body"><div class="ex-inner">${head}${vs}
       <p class="reason">${ic("info")}<span>${esc(t.note)}</span></p>
       ${ex.rir ? `<p class="rir"><b>RIR</b><span>${rirParts(ex).map(x => `<i>${esc(x)}</i>`).join("")}</span><small>${rirWeekOne() ? "reps left in the tank. Week 1: stop at 1, don't go to 0 yet" : "reps left in the tank, set by set"}</small></p>` : ""}
-      ${videoFor(ex) ? `<a class="vid-link" id="vid-${id}" href="${esc(videoFor(ex))}" target="_blank" rel="noopener noreferrer">${vidIcon(videoFor(ex))}<span>Watch form video</span></a>` : ""}
+      ${videoFor(ex) ? `<a class="vid-link" id="vid-${id}" href="${esc(videoFor(ex))}" target="_blank" rel="noopener noreferrer">${vidIcon(videoFor(ex))}<span>${isSearch(videoFor(ex)) ? "Find form videos" : "Watch form video"}</span></a>` : ""}
       ${ex.barbell && !ex.bw ? `<div class="plate-slot">${plateStripHTML(plateW, key)}</div>` : ""}
       <div class="sets"><div class="set-head micro" aria-hidden="true"><span>Set</span><span>${esc(wLbl)}</span><span>Reps</span><span></span></div>${setRows}</div>
       ${foot}</div></div></article>`;
@@ -2032,7 +2085,8 @@ window.OVERLOAD_PUBLIC = true;
     if (!S.progEx || !exById(S.progEx)) { const wd = exs.find(e => history(e.id).length); S.progEx = (wd || exs[0]).id; }
     const ex = exById(S.progEx);
     const ordered = days().flatMap(d => exs.filter(e => (e.day || "General") === d));
-    const chips = `<div class="chip-row" role="group" aria-label="Choose exercise">${ordered.map(e => `<button class="chip on-card${history(e.id).length ? "" : " dim"}" id="pe-${esc(e.id)}" data-act="prog-ex" data-v="${esc(e.id)}" aria-pressed="${e.id === ex.id}" title="${esc(e.name)}"><span class="chip-t">${esc(e.name)}</span></button>`).join("")}</div>`;
+    const twin = e => (exercises().filter(x => x.name === e.name).length > 1 ? " · " + String(e.day || "General").split("·")[0].trim() : "");
+    const chips = `<div class="chip-row" role="group" aria-label="Choose exercise">${ordered.map(e => `<button class="chip on-card${history(e.id).length ? "" : " dim"}" id="pe-${esc(e.id)}" data-act="prog-ex" data-v="${esc(e.id)}" aria-pressed="${e.id === ex.id}" title="${esc(e.name + twin(e))}"><span class="chip-t">${esc(e.name + twin(e))}</span></button>`).join("")}</div>`;
     const { repsMode, pts } = progPoints(ex);
     const first = pts[0], lastP = pts[pts.length - 1];
     let tiles;
@@ -2098,8 +2152,7 @@ window.OVERLOAD_PUBLIC = true;
     </div>`;
   }
   function planDayDefault(ds) {
-    const wd = new Date().toLocaleDateString("en-US", { weekday: "short" }).toLowerCase();
-    return ds.find(d => String(d).toLowerCase().startsWith(wd)) || ds[0];
+    return ds.find(d => weekdayOf(d) === new Date().getDay()) || ds[0];
   }
   function planHTML() {
     const exs = exercises(), ds = days();
@@ -2258,7 +2311,7 @@ window.OVERLOAD_PUBLIC = true;
   function openEditor(id, day) {
     const ex = id ? exById(id) : null, u = unit();
     S.edit = ex
-      ? { id: ex.id, name: ex.name, day: ex.day || "General", sets: +ex.sets || 3, lo: +ex.lo || 8, hi: Math.max(+ex.hi || 8, +ex.lo || 8), inc: +ex.inc || 0, barbell: !!ex.barbell, bw: !!ex.bw, rest: ex.rest ? +ex.rest : null, video: videoFor(ex), vErr: "", err: "", confirmDel: false, incTouched: true }
+      ? { id: ex.id, name: ex.name, day: ex.day || "General", sets: +ex.sets || 3, lo: +ex.lo || 8, hi: Math.max(+ex.hi || 8, +ex.lo || 8), inc: +ex.inc || 0, barbell: !!ex.barbell, bw: !!ex.bw, rest: ex.rest ? +ex.rest : null, video: isSearch(videoFor(ex)) ? "" : videoFor(ex), hadVideo: !!videoFor(ex) && !isSearch(videoFor(ex)), vErr: "", err: "", confirmDel: false, incTouched: true }
       : { id: null, name: "", day: day || (S.day && S.day !== ALL ? S.day : days()[0] || "General"), sets: 3, lo: 8, hi: 8, inc: u === "kg" ? 2.5 : 5, barbell: false, bw: false, rest: null, video: "", vErr: "", err: "", confirmDel: false, incTouched: false };
     openSheet({ type: "editor" });
   }
@@ -2332,7 +2385,7 @@ window.OVERLOAD_PUBLIC = true;
     else { ex = { id: rid(), name, day, sets: P.sets, lo: P.lo, hi: P.hi, inc: P.inc, barbell: !!E.barbell }; S.profile.exercises.push(ex); }
     if (E.bw) ex.bw = true; else delete ex.bw;
     if (E.rest) ex.rest = +E.rest; else delete ex.rest;
-    if (vid) { ex.video = vid; delete ex.videoOff; } else { delete ex.video; if (ex.rir) ex.videoOff = true; else delete ex.videoOff; }
+    if (vid) { ex.video = vid; delete ex.videoOff; } else { delete ex.video; if (E.hadVideo) { delete ex.videoOff; const f = videoFor(ex); if (f && !isSearch(f)) ex.videoOff = true; } }
     Object.keys(S.draft).forEach(k => { if (k.endsWith("|" + ex.id)) delete S.draft[k]; });
     Store.saveProfile();
     if (S.tab === "exercises") {
@@ -2355,7 +2408,7 @@ window.OVERLOAD_PUBLIC = true;
   function summaryData(date) {
     const s = S.sessions[sessionId(date)]; if (!s) return null;
     /* the plan is the session's own workout day (not whatever chip is selected), plus anything logged off-plan */
-    const ds = days(), sd = [s.day, dayOfSession(s), S.day].find(d => d && d !== ALL && ds.includes(d));
+    const ds = days(), sd = [dayOfSession(s), S.day].find(d => d && d !== ALL && ds.includes(d));
     const logged = Object.keys(s.entries || {});
     const planList = sd ? dayList(sd) : [];
     logged.forEach(id => { const ex = exById(id); if (ex && !planList.includes(ex)) planList.push(ex); });
@@ -2697,10 +2750,13 @@ window.OVERLOAD_PUBLIC = true;
   function videoFor(ex) {
     if (ex.videoOff) return "";
     if (ex.video) return safeVideo(ex.video);
-    if (!ex.rir) return "";
     const hit = COACH_PLAN.find(p => p[0] === ex.name && p[1] === ex.day);
-    return hit ? hit[8] : "";
+    if (hit) return hit[8];
+    if (!STARTER.some(p => p[0] === ex.name)) return "";
+    const same = COACH_PLAN.find(p => p[0] === (ex.name === "Calf Raise" ? "Standing Calf Raise" : ex.name));
+    return same ? same[8] : "https://www.youtube.com/results?search_query=" + encodeURIComponent(ex.name + " proper form");
   }
+  const isSearch = u => u.includes("/results?search_query=");
   const IG_IC = '<svg class="ic ic-ig" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="5.5" fill="none" stroke="currentColor" stroke-width="2.2"/><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="2.2"/><circle cx="17.3" cy="6.7" r="1.3" fill="currentColor" stroke="none"/></svg>';
   const YT_IC = '<svg class="ic ic-yt" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="4" fill="currentColor" stroke="none"/><path d="M10 9l5 3-5 3z" fill="var(--yt-play)" stroke="none"/></svg>';
   function planExercises(plan, u) {
@@ -2807,7 +2863,7 @@ window.OVERLOAD_PUBLIC = true;
     const id = sessionId(S.date), s = S.sessions[id];
     if (!s) { toast("Tick at least one set first.", { kind: "err" }); return; }
     s.finishedAt = Date.now() - (s.updatedAt || 0) > 3 * 3600e3 ? s.updatedAt || Date.now() : Date.now(); if (!s.startedAt) s.startedAt = s.finishedAt;
-    if (S.day && S.day !== ALL) s.day = S.day;
+    s.day = dayOfSession(s) || (S.day !== ALL && S.day) || undefined; if (!s.day) delete s.day;
     s.updatedAt = Date.now();
     Store.saveSession(id, "meta"); invalidate(); render();
     openSheet({ type: "summary", date: S.date, celebrate: true });
@@ -2895,7 +2951,7 @@ window.OVERLOAD_PUBLIC = true;
       case "date-step": S.date = addDays(S.date, +v); S.day = null; render(); break;
       case "date-today": S.date = today(); S.day = null; render(); break;
       case "date-set": if (v !== S.date) { S.date = v; S.day = null; render(); } break;
-      case "day": S.day = b.dataset.all ? ALL : v; render(); break;
+      case "day": S.day = b.dataset.all ? ALL : v; S.dayAuto = false; render(); break;
       case "tick": onTick(ex, +b.dataset.i); break;
       case "add-set": {
         const rows = draftFor(ex, S.date), l = rows[rows.length - 1] || { w: ex.bw ? 0 : "", r: ex.lo };
@@ -2948,7 +3004,7 @@ window.OVERLOAD_PUBLIC = true;
         break;
       }
       case "err-reset": S.date = today(); S.day = null; S.draft = {}; S.expanded = {}; S.sheet = null; S.edit = null; renderSheet(); setTab("today"); break;
-      case "hs-edit": { const s = S.sessions[v]; if (!s) break; S.date = v.slice(2); S.day = s.day && days().includes(s.day) ? s.day : null; setTab("today"); break; }
+      case "hs-edit": { const s = S.sessions[v]; if (!s) break; S.tab = "history"; S.date = v.slice(2); S.day = null; setTab("today"); break; }
       case "hs-del": S.histDel = v; render(); break;
       case "hs-del-no": S.histDel = null; render(); break;
       case "hs-del-yes": {
@@ -3031,7 +3087,7 @@ window.OVERLOAD_PUBLIC = true;
       /* the rows this card was drawn from (not a freshly rebuilt draft) */
       const rows = S.draft[S.date + "|" + ex.id] || draftFor(ex, S.date), row = rows[+inp.dataset.i]; if (!row) return;
       const f = inp.dataset.f, txt = inp.value.replace(",", ".").trim();
-      row[f] = txt;
+      row[f] = txt; keepDraft();
       if (f === "w" && ex.barbell && !ex.bw) {
         const slot = $(".plate-slot", card), w = Number(txt);
         if (slot && txt !== "" && isFinite(w)) slot.innerHTML = plateStripHTML(w, S.date + "|" + ex.id);
@@ -3209,7 +3265,7 @@ window.OVERLOAD_PUBLIC = true;
     }
     lastToday = now; requestRender();
   }
-  document.addEventListener("visibilitychange", () => { if (document.hidden) Store.flush(); else { checkDay(); tickRest(); } });
+  document.addEventListener("visibilitychange", () => { if (document.hidden) { Store.flush(); keepDraft(true); } else { checkDay(); tickRest(); } });
 
   /* =====================================================================
      18. BOOT

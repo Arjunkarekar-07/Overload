@@ -1,7 +1,7 @@
 // Google sign-in and per-person storage for the hosted version of Overload.
 // The app asks window.claude.use("db" | "user" | "downloads"); here those are answered by Firebase.
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.6.0/firebase-app.js";
-import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut } from "https://www.gstatic.com/firebasejs/12.6.0/firebase-auth.js";
+import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signInWithRedirect, getRedirectResult, signOut } from "https://www.gstatic.com/firebasejs/12.6.0/firebase-auth.js";
 import {
   initializeFirestore, persistentLocalCache, persistentMultipleTabManager,
   doc, collection, getDoc, setDoc, deleteDoc, deleteField, onSnapshot,
@@ -92,8 +92,8 @@ function forgetDevice() {
 }
 
 async function start() {
-  let firebaseConfig;
-  try { ({ firebaseConfig } = await import("./firebase-config.js")); } catch (e) { console.error(e); }
+  let firebaseConfig, ownLoginHost;
+  try { ({ firebaseConfig, ownLoginHost } = await import("./firebase-config.js")); } catch (e) { console.error(e); }
   if (!firebaseConfig) {
     showGate(false);
     say("Setup problem in firebase-config.js. Keep the words \"export const firebaseConfig =\" and check the commas.");
@@ -104,7 +104,11 @@ async function start() {
     say("Setup isn't finished: add your Firebase config to firebase-config.js.");
     return;
   }
-  const app = initializeApp(firebaseConfig), auth = getAuth(app);
+  /* our own address for the login pages keeps the login in the same storage as the app */
+  const own = location.hostname === ownLoginHost;
+  const app = initializeApp(own ? { ...firebaseConfig, authDomain: ownLoginHost } : firebaseConfig), auth = getAuth(app);
+  /* opened from a home screen icon: a login window can't report back there, so go to Google and return */
+  const fromIcon = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
   auth.useDeviceLanguage();
   let current = null, leaving = false;
 
@@ -114,6 +118,8 @@ async function start() {
     if (!user) { showGate(true); return; }
 
     current = user.uid;
+    /* ask the browser not to clear the login and unsent sets when storage runs low */
+    try { navigator.storage?.persist?.().catch(() => {}); } catch (e) { /* not supported */ }
     const fs = initializeFirestore(app, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) });
     window.overloadAccount = {
       label: user.email || user.displayName || "Google account",
@@ -138,23 +144,30 @@ async function start() {
     say("Google login doesn't work inside this app's browser. Open this link in Chrome or Safari.");
   }
 
+  const explain = e => {
+    const text = {
+      "auth/popup-closed-by-user": "",
+      "auth/cancelled-popup-request": "",
+      "auth/popup-blocked": "Your browser blocked the login window. Allow pop-ups for this site and try again.",
+      "auth/unauthorized-domain": "This web address isn't allowed yet. Add " + location.hostname + " in Firebase › Authentication › Settings › Authorized domains.",
+      "auth/operation-not-allowed": "Google login is off. Turn it on in Firebase › Authentication › Sign-in method.",
+      "auth/configuration-not-found": "Google login is off. Turn it on in Firebase › Authentication › Sign-in method.",
+      "auth/network-request-failed": "No connection. Check your internet and try again.",
+    }[e.code];
+    say(text ?? "Couldn't log in (" + (e.code || e.message) + "). Try again.");
+  };
+  if (own) getRedirectResult(auth).catch(explain);
+
   btn.addEventListener("click", async () => {
     say(""); btn.disabled = true;
     try {
       const google = new GoogleAuthProvider();
       google.setCustomParameters({ prompt: "select_account" });
-      await signInWithPopup(auth, google);
+      if (own && fromIcon) { await signInWithRedirect(auth, google); return; }
+      try { await signInWithPopup(auth, google); }
+      catch (e) { if (own && e.code === "auth/popup-blocked") await signInWithRedirect(auth, google); else throw e; }
     } catch (e) {
-      const text = {
-        "auth/popup-closed-by-user": "",
-        "auth/cancelled-popup-request": "",
-        "auth/popup-blocked": "Your browser blocked the login window. Allow pop-ups for this site and try again.",
-        "auth/unauthorized-domain": "This web address isn't allowed yet. Add " + location.hostname + " in Firebase › Authentication › Settings › Authorized domains.",
-        "auth/operation-not-allowed": "Google login is off. Turn it on in Firebase › Authentication › Sign-in method.",
-        "auth/configuration-not-found": "Google login is off. Turn it on in Firebase › Authentication › Sign-in method.",
-        "auth/network-request-failed": "No connection. Check your internet and try again.",
-      }[e.code];
-      say(text ?? "Couldn't log in (" + (e.code || e.message) + "). Try again.");
+      explain(e);
     } finally { btn.disabled = false; }
   });
 }
